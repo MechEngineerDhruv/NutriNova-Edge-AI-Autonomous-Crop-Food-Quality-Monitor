@@ -1,8 +1,9 @@
-@"
 venv/
 __pycache__/
 *.pyc
 .idea/
 *.db
 *.sqlite3
-"@ | Set-Content -Encoding utf8 .gitignore
+*.csv
+*.log
+sync_git.bat
