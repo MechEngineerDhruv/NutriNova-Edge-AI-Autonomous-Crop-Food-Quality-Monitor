@@ -1,7 +1,13 @@
 # NutriNova — Edge-AI Autonomous Crop & Food Quality Monitor
 
 <!-- 
-![Prototype 1](Real_Project_Hardware.jpg)
+<p align="center">
+  <img src="images/screenshot1.png" width="500" alt="First Image">
+</p>
+
+<p align="center">
+  <img src="images/screenshot2.png" width="500" alt="Second Image">
+</p>
 -->
 
 NutriNova is a three-tier Edge-AI IoT monitoring system built for real-time crop microclimate telemetry, post-harvest spoilage detection, remote buzzer actuation, and hybrid cloud/offline pest and disease triage.

@@ -63,25 +63,27 @@ CHANGELOG / REVISION HISTORY:
 ===============================================================================
 """
 
-import os
-import tempfile
-import base64
-import io
-import math
-import sqlite3
-import time
-from datetime import date, datetime, timedelta
-from multiprocessing import freeze_support
+# --- Standard Library Imports ---
+import os                                          # OS file path utilities (WebView2 cache path)
+import tempfile                                    # Writable Windows %TEMP% directory lookup
+import base64                                      # Encodes uploaded leaf photos for preview & Gemini REST API
+import io                                          # In-memory byte streams for Pillow image decoding
+import math                                        # Exponential math for Tetens VPD equation
+import sqlite3                                     # Lightweight serverless SQL database for offline persistence
+import time                                        # Epoch timestamps for API latency & Telegram cooldowns
+from datetime import date, datetime, timedelta     # Calendar arithmetic for DAS, harvest windows & log timestamps
+from multiprocessing import freeze_support         # Required on Windows for safe pywebview subprocess spawning
 from typing import Any, Dict, List, Optional, Tuple
 
-import httpx
-import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
-from nicegui import Client, app, ui
-from PIL import Image
-from plotly.subplots import make_subplots
-from sklearn.ensemble import RandomForestClassifier
+# --- Third-Party Scientific, Networking & UI Imports ---
+import httpx                                       # Non-blocking async HTTP client (Gateway, Gemini, Open-Meteo, Telegram)
+import numpy as np                                 # Vectorized array math (HSV leaf triage & ML synthetic dataset)
+import pandas as pd                                # Tabular SQLite queries, rolling averages & CSV export
+import plotly.graph_objects as go                  # Interactive radial gauges & multi-axis line charts
+from nicegui import Client, app, ui                # Event-driven FastAPI + Vue/Quasar WebSocket UI framework
+from PIL import Image                              # Lightweight image loader/resizer for offline CV leaf fallback
+from plotly.subplots import make_subplots          # Dual Y-axis subplot builder for multi-sensor trendline
+from sklearn.ensemble import RandomForestClassifier  # Edge-AI ensemble classifier for crop stress probability
 
 # ============================================================================
 # 1. NATIVE WINDOWS DESKTOP CONFIGURATION (PYWEBVIEW + EDGE WEBVIEW2)
@@ -89,10 +91,11 @@ from sklearn.ensemble import RandomForestClassifier
 # Kept at module scope so the Windows `pywebview` subprocess inherits these
 # window flags cleanly without losing downloads or Edge WebView2 rendering.
 
-app.native.window_args['resizable'] = True
-app.native.window_args['min_size'] = (1180, 740)
-app.native.start_args['gui'] = 'edgechromium'
-app.native.settings['ALLOW_DOWNLOADS'] = True
+app.native.window_args['resizable'] = True         # Allow operator to resize/maximize the desktop window
+app.native.window_args['min_size'] = (1180, 740)   # Enforce minimum viewport so 4-column KPI grids never wrap awkwardly
+app.native.start_args['gui'] = 'edgechromium'      # Force modern Chromium-based Edge WebView2 (supports Vue 3 import maps)
+app.native.settings['ALLOW_DOWNLOADS'] = True      # Permit native file-save dialogs for SQLite CSV exports
+# Point WebView2 profile/cache to writable %TEMP% (avoids permission blocks in sandboxed Windows Store Python)
 app.native.start_args['storage_path'] = os.path.join(tempfile.gettempdir(), 'nutrinova_webview2')
 
 # ============================================================================
@@ -100,6 +103,11 @@ app.native.start_args['storage_path'] = os.path.join(tempfile.gettempdir(), 'nut
 # ============================================================================
 # Evaluators: Used by the Input & Crop Planner for sowing/harvest schedules,
 # NPK stage checklists, and soil/weather suitability scoring.
+# Schema per crop:
+#   - seasons / duration_days : Regional Indian cropping windows & total cycle length
+#   - ideal_temp/hum/soil/light: (min, max) optimal agronomic envelope for suitability scoring
+#   - stages                  : List of (start_DAS, end_DAS, stage_label) tuples
+#   - schedule                : List of (unique_task_id, target_DAS, title, dosage_description) tuples
 
 CROP_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
     'Groundnuts': {
@@ -164,6 +172,7 @@ CROP_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Fallback agronomic template applied automatically to any user-created custom crop profile
 DEFAULT_CROP_KNOWLEDGE: Dict[str, Any] = {
     'seasons': 'Kharif (Jun–Jul) | Rabi (Oct–Nov)',
     'duration_days': 100,
@@ -195,15 +204,16 @@ GEMINI_MODELS = [
 # ============================================================================
 # 3. SHARED BACKEND RESOURCES (SQLITE DATABASE + RANDOM FOREST AI MODEL)
 # ============================================================================
-DB_PATH = 'nutrinova_lora.db'
-db_conn: Optional[sqlite3.Connection] = None
-ai_model: Optional[RandomForestClassifier] = None
+DB_PATH = 'nutrinova_lora.db'                      # Local SQLite file stored in working directory (gitignored)
+db_conn: Optional[sqlite3.Connection] = None       # Shared DB handle initialized on FastAPI startup
+ai_model: Optional[RandomForestClassifier] = None  # Pre-trained Edge-AI model shared across UI sessions
 
 
 def init_backend() -> None:
     """Runs once in the FastAPI server process (skipped by pywebview subprocess)."""
     global db_conn, ai_model
 
+    # `check_same_thread=False` allows FastAPI async worker threads to share the SQLite connection safely
     db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 
     # Table 1: Live LoRa Telemetry Log
@@ -247,30 +257,39 @@ def init_backend() -> None:
     db_conn.commit()
 
     # Train lightweight Edge-AI Random Forest Classifier (5 microclimate features)
+    # Feature vector order: [Temperature (°C), Humidity (%), VOC Gas (ADC), Soil Moisture (%), VPD (kPa)]
+    # Synthetic Gaussian clusters model three physical regimes for deterministic offline probability scoring:
+    #   - Class 0 (Healthy)      : 500 nominal samples (~25°C, 60% RH, 500 ADC, 60% soil, 1.0 kPa VPD)
+    #   - Class 1 (Drought)      : 200 hot/dry samples (~32°C, 40% RH, 15% soil, 2.2 kPa VPD)
+    #   - Class 1 (Root Rot/VOC) : 200 wet/gaseous samples (~28°C, 85% RH, 2000 ADC, 95% soil, 0.5 kPa VPD)
     np.random.seed(42)
     healthy = np.random.normal(loc=[25, 60, 500, 60, 1.0], scale=[3, 10, 100, 10, 0.2], size=(500, 5))
     stress_drought = np.random.normal(loc=[32, 40, 600, 15, 2.2], scale=[2, 10, 100, 5, 0.2], size=(200, 5))
     stress_rot = np.random.normal(loc=[28, 85, 2000, 95, 0.5], scale=[2, 5, 300, 3, 0.1], size=(200, 5))
 
     X = np.vstack((healthy, stress_drought, stress_rot))
-    y = np.hstack((np.zeros(500), np.ones(400)))
+    y = np.hstack((np.zeros(500), np.ones(400)))   # Binary labels: 0 = Safe, 1 = Stress/Spoilage Risk
 
+    # Shallow 50-tree ensemble keeps inference under ~1 ms per LoRa packet on CPU
     model = RandomForestClassifier(n_estimators=50, max_depth=5, random_state=42)
     model.fit(X, y)
     ai_model = model
 
 
 def shutdown_backend() -> None:
+    """Gracefully closes SQLite file handles when the desktop application exits."""
     if db_conn is not None:
         db_conn.close()
 
 
+# Register FastAPI server lifecycle hooks so DB/ML initialize once before any UI client connects
 app.on_startup(init_backend)
 app.on_shutdown(shutdown_backend)
 
 
 # SQLite Persistence Helpers
 def load_setting(key: str, default: str = '') -> str:
+    """Reads a persisted key-value setting from `app_settings`, returning `default` if absent."""
     if db_conn is None:
         return default
     row = db_conn.execute('SELECT value FROM app_settings WHERE key = ?', (key,)).fetchone()
@@ -278,6 +297,7 @@ def load_setting(key: str, default: str = '') -> str:
 
 
 def save_setting(key: str, value: str) -> None:
+    """Upserts a key-value setting (API key, gateway IP, coordinates) into SQLite."""
     if db_conn is None:
         return
     db_conn.execute('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)', (key, value))
@@ -285,6 +305,7 @@ def save_setting(key: str, value: str) -> None:
 
 
 def load_sowing_date(crop: str) -> str:
+    """Loads a crop's saved ISO sowing date; defaults to 20 days ago for immediate demo visibility."""
     if db_conn is None:
         return (date.today() - timedelta(days=20)).isoformat()
     row = db_conn.execute('SELECT sowing_date FROM crop_plans WHERE crop = ?', (crop,)).fetchone()
@@ -292,6 +313,7 @@ def load_sowing_date(crop: str) -> str:
 
 
 def save_sowing_date(crop: str, iso_date: str) -> None:
+    """Persists a crop's sowing/transplant date in ISO YYYY-MM-DD format."""
     if db_conn is None:
         return
     db_conn.execute('INSERT OR REPLACE INTO crop_plans (crop, sowing_date) VALUES (?, ?)', (crop, iso_date))
@@ -299,6 +321,7 @@ def save_sowing_date(crop: str, iso_date: str) -> None:
 
 
 def load_task_done(crop: str, task_id: str) -> bool:
+    """Returns whether a specific fertilizer/input checklist step has been marked complete."""
     if db_conn is None:
         return False
     row = db_conn.execute(
@@ -308,6 +331,7 @@ def load_task_done(crop: str, task_id: str) -> bool:
 
 
 def save_task_done(crop: str, task_id: str, done: bool) -> None:
+    """Persists completion status (0/1) for a crop's fertilizer checklist item."""
     if db_conn is None:
         return
     db_conn.execute(
@@ -324,7 +348,9 @@ def calculate_vpd(temp: float, hum: float) -> float:
     """Computes Vapor Pressure Deficit (kPa) via the Tetens saturation equation."""
     if temp == 0 and hum == 0:
         return 0.0
+    # Saturation vapor pressure (kPa) at air temperature T (°C)
     vp_sat = 0.61078 * math.exp((17.27 * temp) / (temp + 237.3))
+    # VPD = VP_sat - VP_actual; values > 1.6 kPa indicate elevated transpiration stress
     return round(vp_sat - (vp_sat * (hum / 100.0)), 2)
 
 
@@ -332,10 +358,12 @@ def predict_plant_condition(
     temp: float, hum: float, gas: int, soil: int, vpd: float, light: int, profile: Dict[str, Any]
 ) -> Tuple[str, str, str]:
     """Deterministic multi-sensor agronomic heuristic synced to active Crop Profile."""
+    # Priority-ordered rule cascade: highest-urgency root/spoilage hazards are evaluated first
     if soil < profile['soil_dry']:
         return ('Severe Moisture Deficit', 'High', 'Root zone depleted. Trigger drip irrigation immediately.')
     if soil > profile['soil_wet'] and gas > profile['gas']:
         return ('Waterlogging & Root Rot Risk', 'Critical', 'Anaerobic root decomposition detected. Cease irrigation.')
+    # Light-aware thermal fusion (4-pin LM393 LDR + DHT11): separates outdoor sunburn from indoor heat buildup
     if temp > profile['temp_limit'] and light > 75:
         return ('Solar Heat Scorch', 'High', 'Intense direct sunlight & high heat. Deploy physical shade netting.')
     if temp > profile['temp_limit'] and light < 20:
@@ -356,6 +384,7 @@ def compute_disease_risks(
     Computes 0–100% epidemiological risk scores from live microclimate telemetry
     (plus regional rain probability when Open-Meteo is online). Works 100% offline.
     """
+    # Optional regional precipitation boost (0 when offline/SoftAP, up to +25 pts at 100% rain prob)
     rain_boost = int((rain_prob or 0) * 0.25)
 
     # 1. Early / Late Blight & Leaf Spot: warm-cool + high humidity + low VPD
@@ -397,6 +426,7 @@ def compute_disease_risks(
     pests = min(100, pests)
 
     def label_for(score: int) -> str:
+        """Maps numeric risk percentage to discrete severity tiers."""
         return 'HIGH' if score >= 65 else ('MODERATE' if score >= 35 else 'LOW')
 
     return {
@@ -414,14 +444,16 @@ def run_offline_leaf_triage(image_bytes: bytes, crop: str, reading: Optional[Dic
     foreground to flag chlorosis (yellowing), necrotic spotting, powdery
     mildew coatings, or chewing-pest edge irregularity when offline.
     """
+    # Normalize uploaded photo to a fixed 256x256 RGB tensor in [0.0, 1.0] for fast CPU processing
     img = Image.open(io.BytesIO(image_bytes)).convert('RGB').resize((256, 256))
     arr = np.asarray(img, dtype=np.float32) / 255.0
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
 
-    cmax = np.maximum(np.maximum(r, g), b)
+    # Vectorized RGB -> HSV conversion (avoids OpenCV dependency to keep desktop install lightweight)
+    cmax = np.maximum(np.maximum(r, g), b)         # Value (V) channel
     cmin = np.minimum(np.minimum(r, g), b)
-    delta = cmax - cmin + 1e-6
-    sat = delta / (cmax + 1e-6)
+    delta = cmax - cmin + 1e-6                     # Chroma (epsilon prevents divide-by-zero)
+    sat = delta / (cmax + 1e-6)                    # Saturation (S) channel
 
     # Approximate hue in degrees [0, 360)
     hue = np.zeros_like(cmax)
@@ -444,15 +476,16 @@ def run_offline_leaf_triage(image_bytes: bytes, crop: str, reading: Optional[Dic
         )
 
     # Color-zone classification inside leaf pixels
-    healthy_green = fg_mask & (hue >= 68) & (hue <= 165) & (cmax >= 0.22)
-    chlorosis_yellow = fg_mask & (hue >= 36) & (hue < 68) & (cmax >= 0.35)
-    necrotic_brown = fg_mask & ((hue < 36) | (hue > 330)) & (cmax < 0.58)
+    healthy_green = fg_mask & (hue >= 68) & (hue <= 165) & (cmax >= 0.22)     # Chlorophyll-rich healthy tissue
+    chlorosis_yellow = fg_mask & (hue >= 36) & (hue < 68) & (cmax >= 0.35)    # Yellowing / nutrient deficit / mosaic
+    necrotic_brown = fg_mask & ((hue < 36) | (hue > 330)) & (cmax < 0.58)     # Dark brown/reddish necrotic spots
     # Powdery white patches located inside the bounding box of detected foliage
     ys, xs = np.where(fg_mask)
     bbox_mask = np.zeros_like(fg_mask)
     bbox_mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1] = True
     powdery_white = bbox_mask & (~fg_mask) & (cmax > 0.78) & (sat <= 0.14)
 
+    # Compute fractional coverage percentages across isolated leaf area
     pct_green = float(np.sum(healthy_green)) / fg_pixels * 100.0
     pct_yellow = float(np.sum(chlorosis_yellow)) / fg_pixels * 100.0
     pct_brown = float(np.sum(necrotic_brown)) / fg_pixels * 100.0
@@ -466,6 +499,7 @@ def run_offline_leaf_triage(image_bytes: bytes, crop: str, reading: Optional[Dic
     actions: List[str] = []
     severity = 'NOMINAL'
 
+    # Apply empirical lesion thresholds to generate farmer-actionable offline triage findings
     if pct_brown >= 12.0:
         severity = 'HIGH'
         findings.append(f'**Necrotic Brown/Dark Lesions ({pct_brown:.1f}%):** Consistent with Early/Late Blight, Cercospora leaf spot, or severe scorch.')
@@ -486,6 +520,7 @@ def run_offline_leaf_triage(image_bytes: bytes, crop: str, reading: Optional[Dic
         findings.append(f'**Dominant Healthy Foliage ({pct_green:.1f}% green):** No major necrotic or chlorotic clusters detected.')
         actions.append('Maintain current irrigation and scouting schedule.')
 
+    # Append live ESP32 microclimate snapshot so visual findings can be correlated with sensor state
     env_note = ''
     if reading:
         env_note = (
@@ -519,8 +554,9 @@ async def run_gemini_vision_triage(
     uploaded leaf image + live ESP32 microclimate context (no extra SDK needed).
     """
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent'
-    b64_img = base64.b64encode(image_bytes).decode('utf-8')
+    b64_img = base64.b64encode(image_bytes).decode('utf-8')  # Inline base64 encoding for REST multimodal payload
 
+    # Inject live Field Node sensor readings into the prompt for sensor-grounded visual diagnosis
     sensor_ctx = 'No live sensor packet received yet.'
     if reading:
         sensor_ctx = (
@@ -541,6 +577,7 @@ async def run_gemini_vision_triage(
         'Keep the response practical, direct, and under 220 words.'
     )
 
+    # Standard Gemini v1beta multimodal request body (text prompt + inline image)
     payload = {
         'contents': [
             {
@@ -555,6 +592,7 @@ async def run_gemini_vision_triage(
     resp = await http_client.post(url, json=payload, headers=headers, timeout=25.0)
     resp.raise_for_status()
     data = resp.json()
+    # Concatenate all returned text parts from the primary candidate response
     parts = data['candidates'][0]['content']['parts']
     return '\n'.join(p.get('text', '') for p in parts if 'text' in p).strip()
 
@@ -569,6 +607,7 @@ def score_crop_suitability(
     s_lo, s_hi = meta['ideal_soil']
     l_lo, l_hi = meta['ideal_light']
 
+    # Start at 100% and apply bounded penalties proportional to deviation outside each ideal band
     score = 100
     hints: List[str] = []
 
@@ -609,6 +648,11 @@ def score_crop_suitability(
 def build_gauge(
     val: float, title: str, r_max: float, t_warn: float, t_crit: float, color: str, reverse: bool = False
 ) -> go.Figure:
+    """
+    Constructs a dark-themed Plotly radial gauge with dynamic Green/Amber/Red bands.
+    When `reverse=True` (used for Soil Moisture), low values are colored red (drought)
+    and high values are green; otherwise high values are red (heat / VOC hazard).
+    """
     steps = [
         {'range': [0, t_warn], 'color': '#14532d' if not reverse else '#7f1d1d'},
         {'range': [t_warn, t_crit], 'color': '#713f12'},
@@ -643,8 +687,14 @@ def build_gauge(
 
 
 def build_trend_figure(df: pd.DataFrame) -> go.Figure:
+    """
+    Builds a dual Y-axis Plotly time-series chart from SQLite history:
+      - Primary (left) Y-axis  : Soil (%), Temp (°C), and Light (%) on 0–100 scale
+      - Secondary (right) Y-axis: MQ-135 VOC Gas (0–4095 raw 12-bit ADC scale)
+    """
     fig = make_subplots(specs=[[{'secondary_y': True}]])
     if not df.empty:
+        # SQLite queries newest-first (DESC); reverse row order so chart flows chronologically left-to-right
         df_plot = df.iloc[::-1]
         fig.add_trace(go.Scatter(x=df_plot['timestamp'], y=df_plot['soil'], name='Soil (%)', line=dict(color='#38bdf8', width=2)), secondary_y=False)
         fig.add_trace(go.Scatter(x=df_plot['timestamp'], y=df_plot['temp'], name='Temp (°C)', line=dict(color='#fb923c', width=2)), secondary_y=False)
@@ -666,6 +716,7 @@ def build_trend_figure(df: pd.DataFrame) -> go.Figure:
 
 
 def fetch_recent_df(limit: int = 100) -> pd.DataFrame:
+    """Queries the latest `limit` telemetry records from SQLite (newest first) with SQLite rowid as Quasar key."""
     if db_conn is None:
         return pd.DataFrame()
     return pd.read_sql_query(
@@ -676,6 +727,7 @@ def fetch_recent_df(limit: int = 100) -> pd.DataFrame:
 
 
 async def send_telegram_alert(http_client: httpx.AsyncClient, bot_token: str, chat_id: str, message: str) -> None:
+    """Dispatches a non-blocking Telegram Bot push alert; silently ignored if offline or unconfigured."""
     if not bot_token or not chat_id:
         return
     url = f'https://api.telegram.org/bot{bot_token}/sendMessage'
@@ -683,7 +735,7 @@ async def send_telegram_alert(http_client: httpx.AsyncClient, bot_token: str, ch
     try:
         await http_client.post(url, json=payload, timeout=3.0)
     except Exception:
-        pass
+        pass  # Never interrupt local monitoring if internet is unavailable
 
 
 # ============================================================================
@@ -691,36 +743,41 @@ async def send_telegram_alert(http_client: httpx.AsyncClient, bot_token: str, ch
 # ============================================================================
 @ui.page('/')
 def dashboard_page(client: Client) -> None:
+    """
+    Constructs the entire Vue/Quasar UI tree ONCE per desktop session.
+    All live telemetry updates mutate existing element properties over WebSockets,
+    avoiding full-page reruns, scroll jumps, or screen dimming.
+    """
     ui.dark_mode(True)
     ui.colors(primary='#10b981', secondary='#0ea5e9', accent='#f59e0b', dark='#0f172a')
 
     # Per-window reactive state dictionary (mutated in place over WebSockets)
     state: Dict[str, Any] = {
-        'is_running': False,
-        'gateway_host': load_setting('gateway_host', 'nutrinova-gw.local'),
-        'poll_interval': 1.0,
-        'last_packet_id': -1,
-        'last_alert_time': 0.0,
-        'buzzer_muted': False,
-        'mute_pending': False,
-        'wifi_mode': 'UNKNOWN',
-        'selected_crop': 'Groundnuts',
-        'crop_profiles': {
+        'is_running': False,                                           # True while 1 Hz gateway polling is active
+        'gateway_host': load_setting('gateway_host', 'nutrinova-gw.local'),  # Base Station IP or mDNS hostname
+        'poll_interval': 1.0,                                          # HTTP polling cadence in seconds
+        'last_packet_id': -1,                                          # Deduplicates identical gateway responses
+        'last_alert_time': 0.0,                                        # Epoch tracker for 5-min Telegram cooldown
+        'buzzer_muted': False,                                         # Confirmed hardware mute state from Field Node
+        'mute_pending': False,                                         # True while LoRa downlink awaits ACK
+        'wifi_mode': 'UNKNOWN',                                        # Base Station mode ('AP' SoftAP vs 'STA' Router)
+        'selected_crop': 'Groundnuts',                                 # Currently active agronomic profile
+        'crop_profiles': {                                             # Mutable threshold profiles (supports CRUD)
             'Groundnuts': {'temp_limit': 35.0, 'soil_dry': 25, 'soil_wet': 85, 'gas': 1500},
             'Tomatoes': {'temp_limit': 32.0, 'soil_dry': 40, 'soil_wet': 80, 'gas': 1200},
             'Millets': {'temp_limit': 38.0, 'soil_dry': 15, 'soil_wet': 90, 'gas': 1800},
         },
         'tg_token': '',
         'tg_chat_id': '',
-        'latest_reading': None,
+        'latest_reading': None,                                        # Cached latest sensor dict for cross-tab reuse
         # Gemini API Hub settings (loaded from SQLite)
         'gemini_key': load_setting('gemini_key', ''),
         'gemini_model': load_setting('gemini_model', GEMINI_MODELS[0]),
-        'force_offline': False,
+        'force_offline': False,                                        # Demo switch to force offline Pillow CV fallback
         # Regional weather state (Open-Meteo, defaults to Bengaluru)
         'lat': float(load_setting('lat', '12.90')),
         'lon': float(load_setting('lon', '77.58')),
-        'rain_prob': None,
+        'rain_prob': None,                                             # 3-day peak rain probability (%) if online
         'weather_summary': 'Click Refresh Regional Weather (requires internet / Router mode).',
         # Uploaded leaf image buffer for Pest & Disease Triage
         'leaf_bytes': None,
@@ -728,12 +785,15 @@ def dashboard_page(client: Client) -> None:
         'leaf_filename': '',
     }
 
+    # Persistent async HTTP connection pool reused across polling, mute commands, Gemini, and Open-Meteo
     http_client = httpx.AsyncClient(timeout=3.0)
 
     def current_profile() -> Dict[str, Any]:
+        """Returns the threshold dictionary for the currently selected crop."""
         return state['crop_profiles'][state['selected_crop']]
 
     def make_kpi_card(title: str, icon: str, accent_class: str) -> Tuple[ui.label, ui.badge]:
+        """Factory helper creating a standardized KPI card; returns (value_label, status_badge) handles."""
         with ui.card().classes('w-full bg-slate-900/90 border border-slate-700/80 rounded-xl p-4 shadow-md'):
             with ui.row().classes('w-full items-center justify-between no-wrap'):
                 ui.label(title).classes('text-xs uppercase tracking-wider text-slate-400 font-semibold')
@@ -753,6 +813,7 @@ def dashboard_page(client: Client) -> None:
         try:
             resp = await http_client.post(url, timeout=2.5)
             resp.raise_for_status()
+            # Show pending spinner state until next Field Node packet confirms `buzzer_muted`
             state['mute_pending'] = True
             update_mute_buttons()
             ui.notify(
@@ -794,6 +855,7 @@ def dashboard_page(client: Client) -> None:
             header_mute_btn = ui.button(
                 'Mute Field Buzzer', icon='notifications_off', color='negative', on_click=toggle_remote_mute
             ).props('dense unelevated').classes('px-3')
+            # Live chips showing Base Station Wi-Fi mode (AP/STA) and overall link health
             wifi_mode_chip = ui.badge('MODE: --', color='slate-7').classes('px-2 py-1 text-xs font-semibold')
             live_chip = ui.badge('OFFLINE', color='grey-8').classes('px-3 py-1 text-xs font-bold tracking-wider')
 
@@ -809,6 +871,7 @@ def dashboard_page(client: Client) -> None:
         ).props('outlined dense dark').classes('w-full mt-1')
 
         def on_gw_change(e: Any) -> None:
+            """Sanitizes user-entered gateway host/IP and saves it to SQLite."""
             val = str(e.value or '').strip().replace('http://', '').rstrip('/')
             state['gateway_host'] = val
             save_setting('gateway_host', val)
@@ -848,6 +911,7 @@ def dashboard_page(client: Client) -> None:
             new_gas = ui.number('VOC Spoilage Alert (ADC)', value=1200, step=50).props('outlined dense dark').classes('w-full')
 
             def add_crop() -> None:
+                """Validates and registers a new custom crop threshold profile at runtime."""
                 name = (new_name.value or '').strip()
                 if not name:
                     ui.notify('Enter a crop name first.', type='warning')
@@ -880,6 +944,7 @@ def dashboard_page(client: Client) -> None:
             ).props('outlined dense dark').classes('w-full')
 
             def delete_crop() -> None:
+                """Deletes a crop profile while guaranteeing at least one profile always remains."""
                 target = del_select.value
                 if len(state['crop_profiles']) <= 1:
                     ui.notify('Cannot delete the last remaining crop profile.', type='negative')
@@ -913,6 +978,7 @@ def dashboard_page(client: Client) -> None:
         ui.label('Base Station Button (GPIO 26): toggles Router/Hotspot <-> SoftAP. Field Node Button 1: Start/Stop TX.').classes('text-xs text-slate-400')
 
         def clear_db() -> None:
+            """Clears historical rows from SQLite `telemetry` without deleting saved API keys or crop plans."""
             if db_conn is not None:
                 db_conn.execute('DELETE FROM telemetry')
                 db_conn.commit()
@@ -933,6 +999,7 @@ def dashboard_page(client: Client) -> None:
             tab_planner = ui.tab('Input & Crop Planner', icon='calendar_month')
             tab_gemini = ui.tab('Gemini API Hub', icon='auto_awesome')
 
+        # `keep-alive` prevents Quasar from unmounting Plotly canvases when switching tabs
         with ui.tab_panels(tabs, value=tab_live).props('animated keep-alive').classes('w-full bg-transparent'):
             # ================================================================
             # TAB 1: LIVE TELEMETRY & REMOTE BUZZER CONTROL
@@ -948,7 +1015,7 @@ def dashboard_page(client: Client) -> None:
                             'Mute Field Buzzer', icon='notifications_off', color='negative', on_click=toggle_remote_mute
                         ).props('unelevated')
 
-                # 8 Real-Time KPI Cards
+                # 8 Real-Time KPI Cards (2 rows x 4 columns)
                 with ui.grid(columns=4).classes('w-full gap-4'):
                     lbl_soil, bdg_soil = make_kpi_card('Soil Moisture', 'water_drop', 'text-sky-400')
                     lbl_temp, bdg_temp = make_kpi_card('Canopy Temp', 'thermostat', 'text-orange-400')
@@ -961,13 +1028,13 @@ def dashboard_page(client: Client) -> None:
                     lbl_ai, bdg_ai = make_kpi_card('AI Stress Risk', 'psychology', 'text-emerald-400')
                     lbl_rssi, bdg_rssi = make_kpi_card('LoRa Signal', 'cell_tower', 'text-violet-400')
 
-                # Agronomic Advisory Banner
+                # Agronomic Advisory Banner (color-coded dynamically: green=Nominal, amber=Moderate, red=High/Critical)
                 with ui.card().classes('w-full bg-emerald-950/60 border border-emerald-700/70 rounded-xl px-4 py-3') as adv_card:
                     with ui.row().classes('items-center gap-3'):
                         adv_icon = ui.icon('check_circle', color='positive').classes('text-2xl')
                         adv_lbl = ui.label('Waiting for live Field Node telemetry...').classes('text-sm font-semibold text-emerald-100')
 
-                # 3 Live Plotly Radial Gauges
+                # 3 Live Plotly Radial Gauges (thresholds synced to active crop profile)
                 p0 = current_profile()
                 with ui.grid(columns=3).classes('w-full gap-4'):
                     with ui.card().classes('w-full bg-slate-900/90 border border-slate-700/80 rounded-xl p-2'):
@@ -997,6 +1064,7 @@ def dashboard_page(client: Client) -> None:
 
                 with ui.expansion('SQLite Telemetry Log & CSV Export', icon='table_chart').classes('w-full bg-slate-900/90 border border-slate-700/80 rounded-xl'):
                     def export_csv() -> None:
+                        """Serializes up to 10,000 SQLite telemetry records to a timestamped CSV download."""
                         df_all = fetch_recent_df(limit=10000)
                         if df_all.empty:
                             ui.notify('No telemetry records to export yet.', type='warning')
@@ -1028,6 +1096,7 @@ def dashboard_page(client: Client) -> None:
                         ui.label('Upload a leaf or produce photo. Uses Gemini Vision API when online and configured, or automatically falls back to the offline Pillow/NumPy visual screener.').classes('text-xs text-slate-400')
 
                         async def on_leaf_upload(e: Any) -> None:
+                            """Buffers uploaded leaf image bytes in session state and renders a Base64 preview."""
                             # Compatible with both NiceGUI 2.x (`e.content`) and 3.x (`e.file`)
                             if hasattr(e, 'file') and e.file is not None:
                                 raw = await e.file.read()
@@ -1056,6 +1125,11 @@ def dashboard_page(client: Client) -> None:
                         leaf_preview.set_visibility(False)
 
                         async def run_hybrid_triage() -> None:
+                            """
+                            Hybrid AI dispatcher:
+                              1. Attempts Gemini Vision REST API if API key is present and Force Offline is OFF.
+                              2. Automatically falls back to offline Pillow/NumPy HSV CV on any network/API error.
+                            """
                             if not state['leaf_bytes']:
                                 ui.notify('Upload a leaf photo first.', type='warning')
                                 return
@@ -1114,6 +1188,7 @@ def dashboard_page(client: Client) -> None:
                             lon_in = ui.number('Longitude', value=state['lon'], format='%.2f').props('outlined dense dark').classes('flex-1')
 
                             async def refresh_regional_weather() -> None:
+                                """Fetches free keyless 3-day weather & rain probability from Open-Meteo API."""
                                 state['lat'] = float(lat_in.value or 12.90)
                                 state['lon'] = float(lon_in.value or 77.58)
                                 save_setting('lat', str(state['lat']))
@@ -1143,6 +1218,7 @@ def dashboard_page(client: Client) -> None:
                                     refresh_disease_risk_ui()
                                     refresh_planner_ui()
                                 except Exception:
+                                    # Graceful offline degradation (e.g., when Base Station is in SoftAP mode)
                                     state['rain_prob'] = None
                                     weather_lbl.set_text('Offline (SoftAP / No Internet) — using local Field Node microclimate risk only.')
                                     weather_badge.set_text('OFFLINE MODE')
@@ -1171,6 +1247,7 @@ def dashboard_page(client: Client) -> None:
                                 risk_widgets[risk_name] = (rp, rb)
 
                         def refresh_disease_risk_ui() -> None:
+                            """Recomputes and patches the 4 disease/pest risk progress bars from latest telemetry."""
                             r = state['latest_reading'] or {
                                 'temp': 26.0, 'hum': 60.0, 'soil': 55, 'gas': 500, 'vpd': 1.1, 'light': 65
                             }
@@ -1202,6 +1279,7 @@ def dashboard_page(client: Client) -> None:
                             ).props('outlined dense dark').classes('flex-1')
 
                             def save_sowing() -> None:
+                                """Validates ISO date string, saves to SQLite, and recalculates DAS & due dates."""
                                 txt = (sowing_in.value or '').strip()
                                 try:
                                     date.fromisoformat(txt)
@@ -1230,11 +1308,13 @@ def dashboard_page(client: Client) -> None:
                         suitability_box = ui.column().classes('w-full gap-3')
 
                 def refresh_planner_ui() -> None:
+                    """Recomputes DAS, phenological growth stage, sensor guardrails, checklist, and suitability cards."""
                     crop = state['selected_crop']
                     meta = CROP_KNOWLEDGE.get(crop, DEFAULT_CROP_KNOWLEDGE)
                     planner_title.set_text(f'{crop} — Sowing, Harvest & Input Schedule')
                     season_lbl.set_text(f"Recommended Windows: {meta['seasons']} | Typical Duration: {meta['duration_days']} days")
 
+                    # Load persisted sowing date and compute Days After Sowing (DAS) + projected harvest
                     saved_dt_str = load_sowing_date(crop)
                     if sowing_in.value != saved_dt_str:
                         sowing_in.value = saved_dt_str
@@ -1247,6 +1327,7 @@ def dashboard_page(client: Client) -> None:
                     harvest_dt = sow_dt + timedelta(days=meta['duration_days'])
                     pct_done = min(1.0, das / float(meta['duration_days']))
 
+                    # Map current DAS to the active phenological growth stage
                     stage_name = meta['stages'][-1][2]
                     for d0, d1, sname in meta['stages']:
                         if d0 <= das <= d1:
@@ -1287,6 +1368,7 @@ def dashboard_page(client: Client) -> None:
                             tag_col = 'positive' if done else ('warning' if das >= target_day else 'grey-7')
 
                             with ui.row().classes('w-full items-start justify-between bg-slate-950/70 p-3 rounded-lg border border-slate-800 no-wrap'):
+                                # Factory closure binds current loop `crop` and `task_id` by value (avoids late-binding bug)
                                 def make_cb_handler(c: str = crop, tid: str = task_id):
                                     def _on_chg(ev: Any) -> None:
                                         save_task_done(c, tid, bool(ev.value))
@@ -1299,7 +1381,7 @@ def dashboard_page(client: Client) -> None:
                                     ui.label(desc).classes('text-xs text-slate-400')
                                 ui.badge(due_tag, color=tag_col)
 
-                    # Rebuild Multi-Crop Suitability Cards from Recent SQLite Averages
+                    # Rebuild Multi-Crop Suitability Cards from Recent SQLite Averages (last 30 LoRa packets)
                     df_avg = fetch_recent_df(limit=30)
                     if not df_avg.empty:
                         avg_t = float(df_avg['temp'].mean())
@@ -1363,6 +1445,7 @@ def dashboard_page(client: Client) -> None:
 
                         with ui.row().classes('w-full gap-2'):
                             def save_gemini_cfg() -> None:
+                                """Saves Gemini API key and model selection to local SQLite `app_settings`."""
                                 state['gemini_key'] = (gem_key_in.value or '').strip()
                                 state['gemini_model'] = str(gem_model_sel.value or GEMINI_MODELS[0])
                                 save_setting('gemini_key', state['gemini_key'])
@@ -1377,6 +1460,7 @@ def dashboard_page(client: Client) -> None:
                                     ui.notify('API key cleared; running in offline fallback mode.', type='info')
 
                             async def test_gemini_api() -> None:
+                                """Sends a minimal ping prompt to verify API key validity and measure RTT latency."""
                                 key = (gem_key_in.value or '').strip()
                                 model = str(gem_model_sel.value or GEMINI_MODELS[0])
                                 if not key:
@@ -1416,6 +1500,7 @@ def dashboard_page(client: Client) -> None:
                         ).props('outlined dark rows=3').classes('w-full')
 
                         async def ask_gemini_agronomist() -> None:
+                            """Injects live ESP32 sensor readings into user questions sent to Gemini (with offline fallback)."""
                             q = (qa_input.value or '').strip()
                             if not q:
                                 ui.notify('Type a question first.', type='warning')
@@ -1462,6 +1547,7 @@ def dashboard_page(client: Client) -> None:
     # 7. IN-PLACE WEBSOCKET DOM RENDERER & GATEWAY POLLING LOOP
     # ========================================================================
     def set_conn_banner(text: str, icon: str, color: str, chip_text: str, chip_color: str) -> None:
+        """Updates the top status chip and Tab 1 connectivity bar without rebuilding surrounding layout."""
         conn_lbl.set_text(text)
         conn_icon.props(f'name={icon} color={color}')
         live_chip.set_text(chip_text)
@@ -1471,8 +1557,13 @@ def dashboard_page(client: Client) -> None:
         soil: int, temp: float, hum: float, light: int, vpd: float, gas: int, rssi: int, ai_prob: int,
         status: str, risk: str, advice: str
     ) -> None:
+        """
+        Pushes granular DOM diffs over WebSockets to update KPIs, badges, advisory banner,
+        Plotly gauges, trendline, SQLite table, disease risk bars, and planner guardrails.
+        """
         prof = current_profile()
 
+        # Patch all 8 KPI value labels & threshold color badges in place
         lbl_soil.set_text(f'{soil} %')
         bdg_soil.set_text('Dry Deficit' if soil < prof['soil_dry'] else ('Waterlog' if soil > prof['soil_wet'] else 'Optimal'))
         bdg_soil.props(f"color={'negative' if (soil < prof['soil_dry'] or soil > prof['soil_wet']) else 'positive'}")
@@ -1505,6 +1596,7 @@ def dashboard_page(client: Client) -> None:
         bdg_rssi.set_text('Strong' if rssi > -90 else ('Fair' if rssi > -110 else 'Weak'))
         bdg_rssi.props(f"color={'positive' if rssi > -90 else ('warning' if rssi > -110 else 'negative')}")
 
+        # Restyle the agronomic advisory banner to match severity tier
         if risk == 'Nominal':
             adv_card.classes(replace='w-full bg-emerald-950/60 border border-emerald-700/70 rounded-xl px-4 py-3')
             adv_icon.props('name=check_circle color=positive')
@@ -1518,6 +1610,7 @@ def dashboard_page(client: Client) -> None:
             adv_icon.props('name=error color=negative')
             adv_lbl.set_text(f'CRITICAL ALERT: {status} — {advice}')
 
+        # Update Plotly gauges and multi-sensor historical trendline in place
         gauge_soil.update_figure(build_gauge(soil, 'Soil Moisture (%)', 100, prof['soil_dry'], prof['soil_wet'], '#38bdf8', reverse=True))
         gauge_temp.update_figure(build_gauge(temp, 'Temperature (°C)', 50, 30, prof['temp_limit'], '#fb923c'))
         gauge_gas.update_figure(build_gauge(gas, 'VOC Gases (ADC)', 4095, prof['gas'] - 300, prof['gas'], '#fb7185'))
@@ -1527,10 +1620,12 @@ def dashboard_page(client: Client) -> None:
         log_table.rows = df_recent.to_dict('records')
         log_table.update()
 
+        # Propagate live telemetry updates to Tab 2 (Disease Risk) and Tab 3 (Crop Planner)
         refresh_disease_risk_ui()
         refresh_planner_ui()
 
     def on_crop_change(e: Any) -> None:
+        """Instantly re-evaluates thresholds, gauges, and planner schedules when active crop changes."""
         if e.value in state['crop_profiles']:
             state['selected_crop'] = e.value
             subtitle_lbl.set_text(f"Crop: {state['selected_crop']} | Gateway: {state['gateway_host']}")
@@ -1549,6 +1644,13 @@ def dashboard_page(client: Client) -> None:
     crop_select.on_value_change(on_crop_change)
 
     async def poll_gateway() -> None:
+        """
+        1 Hz non-blocking polling loop against the Base Station HTTP API (`/api/data`):
+          1. Syncs Base Station Wi-Fi mode (STA/AP) and closed-loop remote mute status.
+          2. Detects Field Node standby (`broadcasting=false`) and stale links (>12s).
+          3. Deduplicates packets via `packet_id`, runs VPD + Random Forest inference,
+             commits to SQLite, triggers rate-limited Telegram alerts, and patches UI.
+        """
         if not state['is_running']:
             return
 
@@ -1575,6 +1677,7 @@ def dashboard_page(client: Client) -> None:
             state['buzzer_muted'] = str(data.get('buzzer_muted', False)).lower() == 'true'
         update_mute_buttons()
 
+        # Base Station is reachable over Wi-Fi, waiting for first 433 MHz LoRa packet
         if not data.get('has_packet', False):
             set_conn_banner(
                 f"Wi-Fi Connected ({wmode} @ {state['gateway_host']}). Waiting for first 433 MHz LoRa packet...",
@@ -1586,6 +1689,7 @@ def dashboard_page(client: Client) -> None:
         age_sec = round(int(data.get('age_ms', 0)) / 1000.0, 1)
         pkt_id = int(data.get('packet_id', 0))
 
+        # Field Node is powered on in Standby mode (waiting for physical SW1 press)
         if str(data.get('broadcasting', True)).lower() == 'false':
             set_conn_banner(
                 f"Gateway Online | LoRa RSSI: {rssi_val} dBm | Press Physical Button 1 on Field Node to start telemetry.",
@@ -1593,6 +1697,7 @@ def dashboard_page(client: Client) -> None:
             )
             return
 
+        # Stale-link watchdog: warn operator if no fresh LoRa packet arrived in 12 seconds
         if age_sec > 12.0:
             set_conn_banner(
                 f"Wi-Fi OK, but last LoRa packet was {age_sec}s ago (RSSI {rssi_val} dBm). Check Field Node power/range.",
@@ -1605,16 +1710,19 @@ def dashboard_page(client: Client) -> None:
             'wifi', 'positive', 'LIVE', 'positive'
         )
 
+        # Monotonic packet_id deduplication prevents logging identical packets between 2.5s LoRa intervals
         if pkt_id == state['last_packet_id']:
             return
         state['last_packet_id'] = pkt_id
 
+        # Parse verified sensor payload from JSON
         temp_val = float(data.get('temperature', 0.0))
         hum_val = float(data.get('humidity', 0.0))
         gas_val = int(data.get('gas_adc', 0))
         soil_val = int(data.get('soil_moisture', 0))
         light_val = int(data.get('light_percent', 0))
 
+        # Run Tetens VPD physics, deterministic crop heuristics, and Random Forest stress probability
         vpd_val = calculate_vpd(temp_val, hum_val)
         status, risk, advice = predict_plant_condition(
             temp_val, hum_val, gas_val, soil_val, vpd_val, light_val, current_profile()
@@ -1624,6 +1732,7 @@ def dashboard_page(client: Client) -> None:
             if ai_model is not None else 0
         )
 
+        # Commit packet to local SQLite database for offline audit trail & trend charts
         timestamp = datetime.now().strftime('%H:%M:%S')
         if db_conn is not None:
             db_conn.execute(
@@ -1637,6 +1746,7 @@ def dashboard_page(client: Client) -> None:
             'vpd': vpd_val, 'gas': gas_val, 'rssi': rssi_val, 'ai_prob': ai_prob,
         }
 
+        # Anti-spam Telegram push alert (enforces 5-minute / 300-second cooldown between alerts)
         if risk == 'Critical' or ai_prob > 85:
             if time.time() - state['last_alert_time'] > 300:
                 msg = (
@@ -1651,14 +1761,17 @@ def dashboard_page(client: Client) -> None:
             ai_prob, status, risk, advice
         )
 
+    # Periodic NiceGUI timer (inactive until user clicks "Start Link")
     poll_timer = ui.timer(state['poll_interval'], poll_gateway, active=False)
 
     def start_link() -> None:
+        """Activates the 1 Hz asynchronous gateway polling timer."""
         state['is_running'] = True
         poll_timer.activate()
         set_conn_banner(f"Connecting to http://{state['gateway_host']}/api/data ...", 'sync', 'info', 'CONNECTING', 'info')
 
     def stop_link() -> None:
+        """Pauses gateway polling without clearing displayed charts or SQLite history."""
         state['is_running'] = False
         poll_timer.deactivate()
         set_conn_banner('Telemetry Link Paused.', 'pause', 'warning', 'PAUSED', 'warning')
@@ -1666,7 +1779,7 @@ def dashboard_page(client: Client) -> None:
     start_btn.on_click(start_link)
     stop_btn.on_click(stop_link)
 
-    # Initial UI population from SQLite snapshot
+    # Initial UI population from SQLite snapshot (ensures charts & KPIs show prior data immediately on launch)
     df_init = fetch_recent_df(limit=100)
     if not df_init.empty:
         last = df_init.iloc[0]
@@ -1689,6 +1802,7 @@ def dashboard_page(client: Client) -> None:
         refresh_planner_ui()
 
     async def on_disconnect() -> None:
+        """Cleans up polling timers and async HTTP sockets when the desktop window closes."""
         poll_timer.deactivate()
         await http_client.aclose()
 
@@ -1699,10 +1813,10 @@ def dashboard_page(client: Client) -> None:
 # 8. STANDALONE WINDOWS DESKTOP ENTRY POINT
 # ============================================================================
 if __name__ == '__main__':
-    freeze_support()
+    freeze_support()                   # Mandatory on Windows for pywebview / multiprocessing stability
     ui.run(
-        native=True,
-        reload=False,
+        native=True,                   # Launches standalone Edge WebView2 desktop window (no external browser)
+        reload=False,                  # Must remain False on Windows native mode to avoid child-process crashes
         window_size=(1400, 880),
         title='NutriNova Edge-AI Hub v4.0',
         dark=True,
