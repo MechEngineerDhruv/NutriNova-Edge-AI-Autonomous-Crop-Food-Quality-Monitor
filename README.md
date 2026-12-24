@@ -1,29 +1,18 @@
 # NutriNova — Edge-AI Autonomous Crop & Food Quality Monitor
 
+<!-- 
+![Prototype 1](Real_Project_Hardware.jpg)
+-->
+
 NutriNova is a three-tier Edge-AI IoT monitoring system built for real-time crop microclimate telemetry, post-harvest spoilage detection, remote buzzer actuation, and hybrid cloud/offline pest and disease triage.
 
-Developed under **ASIP-101 Food and Nutrition 2** at the Department of Mechanical Engineering, Atria Institute of Technology.
+Developed under **ASIP-101 Food and Nutrition** at Atria Institute of Technology.
 
 ---
 
 ## System Architecture
 
-```text
-┌──────────────────────────────┐        433 MHz LoRa (Bidirectional)        ┌───────────────────────────────┐
-│      Tier 1: Field Node      │ ─────────────────────────────────────────► │    Tier 2: Base Station       │
-│  ESP32-DEVKITC-VE + Ra-02    │ ◄───────────────────────────────────────── │  ESP32 DEVKIT V1 DOIT + Ra-02 │
-│  DHT11 | MQ-135 | Soil v1.2  │         Telemetry JSON / CMD:MUTE          │  HTTP /api/data & /api/mute   │
-│  LM393 | 16x2 LCD | Buzzer   │                                            │  HW Wi-Fi Mode Button (D26)   │
-└──────────────────────────────┘                                            └──────────────┬────────────────┘
-                                                                                           │ Local Wi-Fi (STA / SoftAP)
-                                                                                           ▼
-                                                                            ┌───────────────────────────────┐
-                                                                            │  Tier 3: Windows Desktop Hub  │
-                                                                            │  NiceGUI (Vue/Quasar) + SQLite│
-                                                                            │  Random Forest | Gemini Vision│
-                                                                            │  Offline CV | Crop Planner    │
-                                                                            └───────────────────────────────┘
-```
+![Block Diagram](Block-Diagram.jpg)
 
 ### Key Features
 * **Bidirectional 433 MHz LoRa Link:** JIVITH Ra-02 (SX1278) transceivers configured at `+20 dBm`, `SF10`, `125 kHz`, `CR 4/5`, and SyncWord `0xF3` for long-range telemetry and closed-loop remote buzzer muting (`CMD:MUTE` / `CMD:UNMUTE`).
@@ -132,12 +121,6 @@ python Main_Code.py
 1. Enter your Base Station IP (`192.168.4.1` in SoftAP mode, or `nutrinova-gw.local` / router IP in STA mode) and click **Start Link**.
 2. Press **Button 1 (`SW1`)** on the Field Node to start live 433 MHz telemetry transmission.
 3. *(Optional)* Open the **Gemini API Hub** tab to enter a Google AI Studio API key for Gemini Vision leaf screening and telemetry-aware Q&A. Leave blank or enable **Force Offline Fallback** to run 100% offline.
-
----
-
-## Security & Repo Notes
-* `nutrinova_lora.db` stores telemetry logs and your local Gemini API key—it is excluded via `.gitignore` and should never be committed.
-* Replace real Wi-Fi SSID/password values in `Arduino_IDE_Main_Code_RX_BaseStation_WiFi_Gateway_ESP32/` with placeholders before pushing to a public repository.
 
 ---
 
