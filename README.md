@@ -1,10 +1,11 @@
-# NutriNova — Edge-AI Autonomous Crop & Food Quality Monitor
+<h1 align="center">NutriNova — Edge-AI Autonomous Crop & Food Quality Monitor</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/UI-NiceGUI%20%2F%20WebView2-10b981" alt="NiceGUI" />
   <img src="https://img.shields.io/badge/Backend-FastAPI%20%2B%20SQLite3-009688?logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Edge-Dual%20ESP32%20%2B%20433MHz%20LoRa-E7352C?logo=espressif&logoColor=white" alt="ESP32" />
+  <br>
   <img src="https://img.shields.io/badge/Telemetry-Plotly%20Gauges%20%2F%20Trends-3F4F75?logo=plotly&logoColor=white" alt="Plotly" />
   <img src="https://img.shields.io/badge/ML-Random%20Forest-F7931E?logo=scikitlearn&logoColor=white" alt="Scikit-Learn" />
   <img src="https://img.shields.io/badge/Vision-Gemini%20API%20%2F%20Offline%20CV-8E75B2?logo=googlegemini&logoColor=white" alt="Gemini Vision" />
