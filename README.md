@@ -50,7 +50,7 @@ nutri-nova/
 
 ## Hardware Architecture & Schematic
 
-![NutriNova Main Schematic](Main%20Schematic.png)
+![NutriNova Main Schematic](Main_Schematic.jpg)
 
 ### Protection & Power Stability
 * **I2C Level Shifting:** 4-channel bidirectional `BSS138` level shifter isolates the 5V 16x2 I2C LCD pull-ups from ESP32 `IO21`/`IO22` (`3.3V`).
