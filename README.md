@@ -203,10 +203,15 @@ NutriNova addresses this through three engineering principles:
 
 ### 1. Vapor Pressure Deficit (Tetens Physics)
 Calculated on every packet to quantify plant transpiration demand:
-```text
-VP_sat(T) = 0.61078 * exp((17.27 * T) / (T + 237.3))     [kPa]
-VPD       = VP_sat(T) * (1 - RH / 100)                    [kPa]
-```
+
+$$
+VP_{\text{sat}}(T) = 0.61078 \exp\left(\frac{17.27\,T}{T + 237.3}\right) \quad [\text{kPa}]
+$$
+
+$$
+\text{VPD} = VP_{\text{sat}}(T)\left(1 - \frac{RH}{100}\right) \quad [\text{kPa}]
+$$
+
 Values above `1.6 kPa` flag elevated transpiration stress; values above `2.0 kPa` trigger stomatal-closure alerts.
 
 ### 2. Priority-Ordered Deterministic Diagnostic Cascade
